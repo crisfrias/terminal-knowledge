@@ -1,0 +1,18 @@
+{
+  "title": "lazygit",
+  "packages": [
+    "git",
+    "libc6 (>= 2.34)"
+  ],
+  "description": "Herramienta de visualización más cómoda para comandos de git",
+  "options": [
+    {
+      "option": "?",
+      "description": "Ver todas las opciones disponibles en la pantalla actual"
+    },
+    {
+      "option": "TAB/1-2-3-4-5",
+      "description": "Saltar entre pantallas"
+    }
+  ]
+}
