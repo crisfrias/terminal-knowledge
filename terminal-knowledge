@@ -47,10 +47,10 @@ TECLAS:
   ↑ / ↓                    Moverse por menús y sugerencias.
   ENTER                    Seleccionar o confirmar.
   Shift+Enter / Alt+Enter / Ctrl+N  Nueva línea en descripciones y opciones.
-  ESC / q                  Preguntar si guardar cambios en Git y salir.
+  ESC / q                  Preguntar si guardar cambios y salir (q solo en navegación).
   BACK (Retroceso)         Borrar al escribir; volver en navegación.
   Ctrl+W                   Borrar carácter anterior al escribir.
-  Ctrl+V seguido de q/Q    Escribir q/Q sin salir.
+  q / Q                    Letras normales en campos de texto y búsqueda activa.
   e                        Editar la ficha abierta.
   TAB                      Completar con la sugerencia resaltada.
   RePág / AvPág            Desplazarse en la ficha.
@@ -287,7 +287,7 @@ msg_line() { [[ -z "$MESSAGE" ]] || line "$((ROWS-4))" 3 "$MESSAGE" "$RED"; }
 
 # Lee teclas especiales sin introducir caracteres visibles.
 read_key() {
-  local extra seq
+  local extra seq text_mode=${1:-0}
   KEY=''
   local status
   while :; do
@@ -317,12 +317,12 @@ read_key() {
               '1~') KEY='HOME';; '4~') KEY='END';;
               *) KEY='IGNORED';;
             esac;;
-          *) KEY='ESC';;
+          *) KEY='IGNORED';;
         esac
       elif [[ -z "$extra" || "$extra" == $'\r' ]]; then
         KEY='NEWLINE'
       else
-        KEY='ESC'
+        KEY='IGNORED'
       fi
     else
       KEY='ESC'
@@ -337,7 +337,12 @@ read_key() {
   elif [[ "$KEY" == $'\x15' ]]; then KEY='CTRL_U'
   elif [[ -z "$KEY" || "$KEY" == $'\r' ]]; then KEY='ENTER'
   fi
-  case "$KEY" in ESC|q|Q|QUIT) if (( ! EXIT_DIALOG )); then request_exit; fi;; esac
+  if (( ! EXIT_DIALOG )); then
+    case "$KEY" in
+      ESC|QUIT) request_exit;;
+      q|Q) if ((!text_mode)); then request_exit; fi;;
+    esac
+  fi
   return 0
 }
 
@@ -446,7 +451,7 @@ input_text() {
   local label="$1" value="$2" pos="${#2}" view=0 width show cursorchar multiline=${3:-0} top=0 row col i visible rest part before start end target
   INPUT_ACCEPTED=0
   while :; do
-    if ! screen_start; then read_key; continue; fi
+    if ! screen_start; then read_key 1; continue; fi
     header "$label" 'Introduce el texto y pulsa ENTER para confirmar.'
     width=$((COLS-9)); ((width>=8)) || width=8
     if ((multiline)); then
@@ -474,8 +479,8 @@ input_text() {
       done
       line "$((ROWS-5))" 3 "Caracteres: ${#value} · Línea visual: $((row+1))/${#lines[@]}" "$DARKGRAY"
       line "$((ROWS-4))" 3 'Nueva línea: Shift+Enter / Alt+Enter / Ctrl+N' "$BLUE"
-      line "$((ROWS-3))" 3 'Ctrl+V y q: escribir q literal · Ctrl+U: vaciar' "$DARKGRAY"
-      footer 'ENTER aceptar · BACK borrar · ↑↓ mover · ESC/q salir'
+      line "$((ROWS-3))" 3 'Ctrl+U: vaciar' "$DARKGRAY"
+      footer 'ENTER aceptar · BACK borrar · ↑↓ mover · ESC salir'
       printf '\e[?25h\e[%d;%dH' "$((8+row-top))" "$((3+col))"
     else
     ((pos < view)) && view=$pos
@@ -483,11 +488,11 @@ input_text() {
     show="${value:view:width}"
     line 8 3 "${show}" "$FG$BOLD"
     line 10 3 "Caracteres: ${#value}" "$DARKGRAY"
-    footer 'ENTER aceptar · BACK borrar · Ctrl+W borrar · ESC/q salir'
-    line 11 3 'Ctrl+V y q: escribir q literal · Ctrl+U: vaciar' "$DARKGRAY"
+    footer 'ENTER aceptar · BACK borrar · Ctrl+W borrar · ESC salir'
+    line 11 3 'Ctrl+U: vaciar' "$DARKGRAY"
     printf '\e[?25h\e[%d;%dH' 8 "$((3+pos-view))"
     fi
-    read_key
+    read_key 1
     printf '\e[?25l'
     case "$KEY" in
       ENTER) REPLY="$value"; INPUT_ACCEPTED=1; return 0;;
@@ -693,7 +698,7 @@ search_menu() {
     filter_tools "$query"
     ((selected >= ${#MATCHES[@]})) && selected=$((${#MATCHES[@]}-1))
     ((selected<0)) && selected=0
-    if ! screen_start; then read_key; continue; fi
+    if ! screen_start; then read_key "$editing"; continue; fi
     if [[ "$mode" == 'manage' ]]; then
       header 'Añadir / editar herramienta' 'Busca una ficha o escribe un nombre nuevo.'
     else
@@ -728,19 +733,20 @@ search_menu() {
       line "$((ROWS-4))" 3 "$hint" "$DARKGRAY"
     fi
     if ((editing)); then
-      footer '↑↓ TAB ENTER · BACK borrar · ESC/q salir'
+      footer '↑↓ TAB ENTER · BACK borrar · ESC salir'
     else
       footer '↑↓ ENTER · BACK volver · escribe para editar · ESC/q salir'
     fi
-    line 8 3 'Ctrl+V y q: escribir q literal · Ctrl+U: vaciar' "$DARKGRAY"
+    line 8 3 'Ctrl+U: vaciar' "$DARKGRAY"
     if ((editing)); then printf '\e[?25h\e[7;%dH' "$((11+${#query}-view))"; fi
-    read_key
+    read_key "$editing"
     printf '\e[?25l'
     case "$KEY" in
       BACKSPACE)
         if ((!editing)); then return 0; fi
         if ((${#query}>0)); then query="${query:0:${#query}-1}"; selected=0; offset=0; fi;;
-      QUIT|ESC|q|Q) return 1;;
+      QUIT|ESC) return 1;;
+      q|Q) if ((editing)); then query+="$KEY"; selected=0; offset=0; fi;;
       UP) ((${#MATCHES[@]}>0 && selected>0)) && ((selected--));;
       DOWN) ((${#MATCHES[@]}>0 && selected+1<${#MATCHES[@]})) && ((selected++));;
       ERASE) editing=1; if ((${#query}>0)); then query="${query:0:${#query}-1}"; selected=0; offset=0; fi;;
