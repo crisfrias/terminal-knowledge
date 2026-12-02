@@ -1,0 +1,1051 @@
+#!/usr/bin/env bash
+# Terminal Knowledge: fichas de herramientas en JSON, TUI Bash y exportaciones.
+# Dependencia principal: jq. Exportar PDF: pandoc + xelatex.
+set -o pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+DATA_DIR="$SCRIPT_DIR/data"
+EXPORT_DIR="$SCRIPT_DIR/exports"
+
+# Paleta derivada del .bashrc (Vim Slate)
+BG=$'\e[48;2;38;38;38m'
+FG=$'\e[38;2;255;255;255m'
+GRAY=$'\e[38;5;250m'
+DARKGRAY=$'\e[38;5;244m'
+RED=$'\e[38;2;229;53;53m'
+BLUE=$'\e[38;5;110m'
+BOLD=$'\e[1m'
+RESET=$'\e[0m'
+
+# Estado de la interfaz
+TTY_ACTIVE=0
+ROWS=24 COLS=80 KEY='' MESSAGE=''
+TOOL_PATHS=() TOOL_TITLES=() MATCHES=()
+EDITOR_TITLE='' EDITOR_PACKAGES='' EDITOR_DESCRIPTION='' EDITOR_FILE=''
+OPTION_KEYS=() OPTION_DESCRIPTIONS=()
+
+usage() {
+  cat <<'HELP'
+Terminal Knowledge - apuntes de herramientas de Linux
+
+USO:
+  ./terminal-knowledge.sh
+  ./terminal-knowledge.sh --help
+  ./terminal-knowledge.sh --list
+  ./terminal-knowledge.sh --convert md  "nombre-herramienta" [--output archivo.md]
+  ./terminal-knowledge.sh --convert pdf "nombre-herramienta" [--output archivo.pdf]
+
+OPCIONES:
+  (sin argumentos)         Abre la interfaz a pantalla completa.
+  -h, --help               Muestra esta ayuda.
+  -l, --list               Lista las herramientas registradas.
+  -c, --convert FORMATO NOMBRE
+                           Exporta una ficha como md o pdf.
+  -o, --output RUTA        Ruta de salida (solo con --convert).
+
+TECLAS:
+  ↑ / ↓                    Moverse por menús y sugerencias.
+  ENTER                    Seleccionar o confirmar.
+  Shift+Enter / Alt+Enter / Ctrl+N  Nueva línea en descripciones y opciones.
+  ESC / q                  Preguntar si guardar cambios en Git y salir.
+  BACK (Retroceso)         Borrar al escribir; volver en navegación.
+  Ctrl+W                   Borrar carácter anterior al escribir.
+  Ctrl+V seguido de q/Q    Escribir q/Q sin salir.
+  e                        Editar la ficha abierta.
+  TAB                      Completar con la sugerencia resaltada.
+  RePág / AvPág            Desplazarse en la ficha.
+  ← / →, Inicio / Fin      Mover cursor al editar texto.
+  Ctrl+U                   Borrar el campo actual.
+
+DATOS:
+  Cada herramienta se guarda como JSON en ./data/.
+  Las exportaciones se guardan por defecto en ./exports/.
+
+DEPENDENCIAS:
+  Obligatoria: bash, jq, tput (ncurses-bin), utilidades GNU básicas.
+  Git: git y remoto origin con rama main (solo para sincronizar).
+  PDF: pandoc + xelatex (texlive-xetex).
+HELP
+}
+
+fatal() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+check_deps() {
+  command -v jq >/dev/null 2>&1 || fatal 'Falta jq. Instálalo con: sudo apt install jq'
+}
+
+trim() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  REPLY="$v"
+}
+
+slugify() {
+  local text="${1,,}"
+  # Evitar nombres de archivo inseguros; el título real permanece intacto en JSON.
+  text="$(printf '%s' "$text" | LC_ALL=C sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//; s/^\.+//')"
+  [[ -n "$text" ]] || text='herramienta'
+  REPLY="$text"
+}
+
+sanitize_line() {
+  # La interfaz es de una línea por campo; evita caracteres de control en pantalla.
+  REPLY="$(printf '%s' "$1" | tr '\r\n\t' '   ' | LC_ALL=C tr -d '\000-\010\013-\037\177')"
+}
+
+load_tools() {
+  TOOL_PATHS=() TOOL_TITLES=()
+  local file title
+  local -a files=()
+  while IFS= read -r -d '' file; do files+=("$file"); done \
+    < <(find "$DATA_DIR" -maxdepth 1 -type f -name '*.json' -print0 | sort -z)
+  while IFS=$'\t' read -r title file; do
+    [[ -n "$file" ]] || continue
+    TOOL_TITLES+=("$title")
+    TOOL_PATHS+=("$file")
+  done < <(
+    for file in "${files[@]}"; do
+      title="$(jq -er '.title | select(type == "string" and length > 0)' "$file" 2>/dev/null)" || continue
+      sanitize_line "$title"
+      title="$REPLY"
+      [[ -n "$title" ]] && printf '%s\t%s\n' "$title" "$file"
+    done | LC_ALL=C sort -f
+  )
+}
+
+find_tool() {
+  # Devuelve la ruta en REPLY; coincide con título completo o nombre de JSON,
+  # sin diferenciar mayúsculas/minúsculas.
+  local search="${1,,}" i name
+  REPLY=''
+  for ((i=0; i<${#TOOL_PATHS[@]}; i++)); do
+    name="${TOOL_PATHS[i]##*/}"
+    name="${name%.json}"
+    if [[ "${TOOL_TITLES[i],,}" == "$search" || "${name,,}" == "$search" ]]; then
+      REPLY="${TOOL_PATHS[i]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+filter_tools() {
+  local term="${1,,}" i
+  MATCHES=()
+  for ((i=0; i<${#TOOL_TITLES[@]}; i++)); do
+    [[ "${TOOL_TITLES[i],,}" == *"$term"* ]] && MATCHES+=("$i")
+  done
+}
+
+make_markdown() {
+  local file="$1" destination="$2" title description pkg key desc
+  local -a packages=() options=()
+  title="$(jq -r '.title' "$file")"
+  description="$(jq -r '.description // ""' "$file")"
+  mapfile -t packages < <(jq -r '.packages[]?' "$file")
+  mapfile -t options < <(jq -c '.options[]?' "$file")
+  {
+    printf '# %s\n\n' "$title"
+    printf '## Paquetes instalados\n\n'
+    if ((${#packages[@]})); then
+      for pkg in "${packages[@]}"; do printf -- '- `%s`\n' "${pkg//\`/\\\`}"; done
+    else
+      printf 'No especificados.\n'
+    fi
+    printf '\n## Descripción\n\n%s\n' "${description:-Sin descripción.}"
+    printf '\n## Opciones, comandos y atajos\n\n'
+    if ((${#options[@]})); then
+      for pkg in "${options[@]}"; do
+        key="$(jq -r '.option' <<<"$pkg")"
+        desc="$(jq -r '.description' <<<"$pkg")"
+        if [[ "$key" == *$'\n'* ]]; then
+          printf '### Comando\n\n'
+          while IFS= read -r pkg; do printf '    %s\n' "$pkg"; done <<< "$key"
+          printf '\n%s\n\n' "$desc"
+        else
+          printf '### `%s`\n\n%s\n\n' "${key//\`/\\\`}" "$desc"
+        fi
+      done
+    else
+      printf 'No hay opciones registradas.\n'
+    fi
+  } > "$destination"
+}
+
+convert_tool() {
+  local format="$1" name="$2" output="$3" found base tmp
+  [[ "$format" == 'md' || "$format" == 'pdf' ]] || fatal "Formato no compatible: $format (usa md o pdf)"
+  load_tools
+  find_tool "$name" || fatal "No se encuentra la herramienta '$name'. Usa --list para ver los nombres."
+  found="$REPLY"
+  if [[ -z "$output" ]]; then
+    base="${found##*/}"; base="${base%.json}"
+    output="$EXPORT_DIR/$base.$format"
+  fi
+  mkdir -p -- "$(dirname -- "$output")" || fatal 'No se pudo crear el directorio de salida.'
+  if [[ "$format" == 'md' ]]; then
+    make_markdown "$found" "$output" || fatal 'No se pudo generar el Markdown.'
+  else
+    command -v pandoc >/dev/null 2>&1 || fatal 'Para PDF falta pandoc: sudo apt install pandoc'
+    command -v xelatex >/dev/null 2>&1 || fatal 'Para PDF falta xelatex: sudo apt install texlive-xetex'
+    tmp="$(mktemp --suffix=.md)" || fatal 'No se pudo crear el fichero temporal.'
+    make_markdown "$found" "$tmp" || { rm -f -- "$tmp"; fatal 'No se pudo generar el contenido PDF.'; }
+    if ! pandoc "$tmp" --from=markdown --standalone --pdf-engine=xelatex \
+        -V mainfont='DejaVu Sans' -V geometry:margin=2.2cm -V papersize=a4 \
+        -V colorlinks=true -o "$output"; then
+      rm -f -- "$tmp"
+      fatal 'Falló la creación del PDF. Comprueba los paquetes de LaTeX.'
+    fi
+    rm -f -- "$tmp"
+  fi
+  printf 'Fichero generado: %s\n' "$output"
+}
+
+terminal_restore() {
+  ((TTY_ACTIVE)) || return 0
+  printf '%s\e[?25h%s' "$RESET" "$RESET"
+  tput rmcup 2>/dev/null || true
+  TTY_ACTIVE=0
+}
+
+terminal_setup() {
+  [[ -t 0 && -t 1 ]] || fatal 'La interfaz necesita una terminal interactiva. Usa --help, --list o --convert.'
+  tput smcup || fatal 'Esta terminal no permite el modo de pantalla completa.'
+  TTY_ACTIVE=1
+  trap terminal_restore EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+  printf '\e[?25l'
+}
+
+screen_size() {
+  COLS="$(tput cols 2>/dev/null)"; ROWS="$(tput lines 2>/dev/null)"
+  [[ "$COLS" =~ ^[0-9]+$ ]] || COLS=80
+  [[ "$ROWS" =~ ^[0-9]+$ ]] || ROWS=24
+  ((COLS >= 50 && ROWS >= 22)) || return 1
+  return 0
+}
+
+screen_start() {
+  screen_size || { printf '\e[H\e[2JTerminal demasiado pequeña (mín. 50x22).'; return 1; }
+  printf '%s%s\e[H\e[2J' "$BG" "$FG"
+}
+
+# Imprime una sola línea en coordenadas 1-based sin dejar restos al repintar.
+line() {
+  local y="$1" x="$2" text="$3" color="${4:-$FG}" width
+  (( y >= 1 && y <= ROWS && x >= 1 && x <= COLS )) || return 0
+  text=${text//$'\n'/ ↵ }; text=${text//$'\r'/ }
+  width=$((COLS - x + 1))
+  # Cortar por caracteres Unicode (no por bytes) para evitar romper UTF-8.
+  printf '\e[%d;%dH%s%s%s\e[K%s' "$y" "$x" "$RESET$BG" "$color" "${text:0:width}" "$RESET$BG$FG"
+}
+
+center_line() {
+  local y="$1" text="$2" color="${3:-$FG}" x
+  x=$(( (COLS-${#text})/2+1 )); ((x<1)) && x=1
+  line "$y" "$x" "$text" "$color"
+}
+
+header() {
+  local title="$1" subtitle="${2:-}"
+  center_line 2 'TERMINAL KNOWLEDGE' "$RED$BOLD"
+  center_line 4 "$title" "$RED$BOLD"
+  [[ -z "$subtitle" ]] || center_line 5 "$subtitle" "$DARKGRAY"
+  line 6 3 "$(printf '%*s' "$((COLS-6))" '' | tr ' ' '-')" "$DARKGRAY"
+}
+
+# Fuente Minimal de trazos finos de 3 filas; no depende de DEC ni de figlet.
+block_title() {
+  local y="$1" word="$2" r c glyph part
+  local -a rows=('' '' '')
+  for ((c=0;c<${#word};c++)); do
+    case "${word:c:1}" in
+      T) glyph='┌┬┐| │ | ┴ ';; E) glyph='┌─┐|├┤ |└─┘';;
+      R) glyph='┬─┐|├┬┘|┴└─';; M) glyph='┌┬┐|│││|┴ ┴';;
+      I) glyph='┬|│|┴';; N) glyph='┌┐┌|│││|┘└┘';;
+      A) glyph='┌─┐|├─┤|┴ ┴';; L) glyph='┬  |│  |┴─┘';;
+      K) glyph='┬┌─|├┴┐|┴ ┴';; O) glyph='┌─┐|│ │|└─┘';;
+      W) glyph='┬ ┬|│││|└┴┘';; D) glyph='┌┬┐| ││|─┴┘';;
+      G) glyph='┌─┐|│ ┬|└─┘';; ' ') glyph='   |   |   ';;
+    esac
+    for ((r=0;r<3;r++)); do
+      part="${glyph%%|*}"; glyph="${glyph#*|}"
+      rows[r]+="$part "
+    done
+  done
+  for ((r=0;r<3;r++)); do center_line "$((y+r))" "${rows[r]% }" "$RED$BOLD"; done
+}
+
+footer() {
+  local help="$1"
+  line "$((ROWS-2))" 3 "$(printf '%*s' "$((COLS-6))" '' | tr ' ' '-')" "$DARKGRAY"
+  line "$((ROWS-1))" 3 "$help" "$GRAY"
+}
+
+msg_line() { [[ -z "$MESSAGE" ]] || line "$((ROWS-4))" 3 "$MESSAGE" "$RED"; }
+
+# Lee teclas especiales sin introducir caracteres visibles.
+read_key() {
+  local extra seq
+  KEY=''
+  local status
+  while :; do
+    IFS= read -rsn1 -t 0.3 KEY; status=$?
+    ((status==0)) && break
+    ((status==1)) && exit 0
+    if [[ "$(tput cols 2>/dev/null)" != "$COLS" || "$(tput lines 2>/dev/null)" != "$ROWS" ]]; then KEY='RESIZE'; return 0; fi
+  done
+  if [[ "$KEY" == $'\e' ]]; then
+    if IFS= read -rsn1 -t 0.12 extra; then
+      if [[ "$extra" == '[' || "$extra" == 'O' ]]; then
+        IFS= read -rsn1 -t 0.12 seq || seq=''
+        case "$seq" in
+          A) KEY='UP';; B) KEY='DOWN';; C) KEY='RIGHT';; D) KEY='LEFT';;
+          H) KEY='HOME';; F) KEY='END';;
+          2|3|5|6|1|4|7|8|9|0)
+            local tail='' ch
+            while IFS= read -rsn1 -t 0.12 ch; do
+              tail+="$ch"
+              [[ "$ch" == [a-zA-Z~] ]] && break
+              ((${#tail}<24)) || break
+            done
+            case "$seq$tail" in
+              '13;2u'|'27;2;13~') KEY='NEWLINE';;
+              '13u') KEY='ENTER';;
+              '3~') KEY='DELETE';; '5~') KEY='PGUP';; '6~') KEY='PGDOWN';;
+              '1~') KEY='HOME';; '4~') KEY='END';;
+              *) KEY='IGNORED';;
+            esac;;
+          *) KEY='ESC';;
+        esac
+      elif [[ -z "$extra" || "$extra" == $'\r' ]]; then
+        KEY='NEWLINE'
+      else
+        KEY='ESC'
+      fi
+    else
+      KEY='ESC'
+    fi
+  elif [[ "$KEY" == $'\x7f' || "$KEY" == $'\b' ]]; then KEY='BACKSPACE'
+  elif [[ "$KEY" == $'\t' ]]; then KEY='TAB'
+  elif [[ "$KEY" == $'\x17' ]]; then KEY='ERASE'
+  elif [[ "$KEY" == $'\x16' ]]; then
+    IFS= read -rsn1 KEY || exit 0
+    if [[ "$KEY" == q || "$KEY" == Q ]]; then KEY="LITERAL_$KEY"; else KEY='IGNORED'; fi
+  elif [[ "$KEY" == $'\x0e' ]]; then KEY='NEWLINE'
+  elif [[ "$KEY" == $'\x15' ]]; then KEY='CTRL_U'
+  elif [[ -z "$KEY" || "$KEY" == $'\r' ]]; then KEY='ENTER'
+  fi
+  case "$KEY" in ESC|q|Q|QUIT) if (( ! EXIT_DIALOG )); then request_exit; fi;; esac
+  return 0
+}
+
+# Listado navegable reutilizable. VALUE_RESULT: índice elegido, -1 si BACK.
+# ARRAY de índices de TOOL_PATHS, pasada por nombre.
+select_tool_list() {
+  local label="$1" selected=0 offset=0 visible i index y
+  local -n entries="$2"
+  VALUE_RESULT=-1
+  while :; do
+    if ! screen_start; then read_key; continue; fi
+    header "$label" "${#entries[@]} herramienta(s)"
+    visible=$((ROWS-10)); ((visible>0)) || visible=1
+    ((selected >= ${#entries[@]})) && selected=$((${#entries[@]}-1))
+    ((selected<0)) && selected=0
+    ((selected<offset)) && offset=$selected
+    ((selected >= offset+visible)) && offset=$((selected-visible+1))
+    for ((i=0; i<visible && offset+i<${#entries[@]}; i++)); do
+      index="${entries[offset+i]}"
+      y=$((7+i))
+      if ((offset+i == selected)); then
+        line "$y" 3 "▸ ${TOOL_TITLES[index]}" "$BG$BLUE$BOLD"
+      else
+        line "$y" 3 "  ${TOOL_TITLES[index]}" "$GRAY"
+      fi
+    done
+    if ((${#entries[@]}==0)); then line 8 3 'Todavía no hay herramientas.' "$DARKGRAY"; fi
+    footer '↑↓ seleccionar  ·  ENTER abrir  ·  BACK volver  ·  ESC/q salir'
+    read_key
+    case "$KEY" in
+      UP) ((selected>0)) && ((selected--));;
+      DOWN) ((selected+1<${#entries[@]})) && ((selected++));;
+      ENTER) if ((${#entries[@]}>0)); then VALUE_RESULT="${entries[selected]}"; return 0; fi;;
+      BACKSPACE) return 1;;
+      q|Q|QUIT|ESC) return 1;;
+    esac
+  done
+}
+
+append_wrapped() {
+  local text="$1" prefix="${2:-}" width=$((COLS-10)) row
+  ((width>=12)) || width=12
+  while IFS= read -r row; do
+    DETAIL_LINES+=("$prefix$row")
+    prefix=''
+  done < <(printf '%s\n' "$text" | fold -s -w "$width")
+}
+
+# scroll virtual de una ficha
+show_detail() {
+  local file="$1" previous="${2:-Volver}" title desc opt i visible scroll=0 maxscroll
+  local -a packages=() options=() DETAIL_LINES=()
+  while :; do
+  DETAIL_LINES=()
+  title="$(jq -r '.title' "$file")"
+  desc="$(jq -r '.description // ""' "$file")"
+  mapfile -t packages < <(jq -r '.packages[]?' "$file")
+  mapfile -t options < <(jq -c '.options[]?' "$file")
+  DETAIL_LINES+=("PAQUETES INSTALADOS")
+  if ((${#packages[@]})); then
+    for opt in "${packages[@]}"; do DETAIL_LINES+=("  • $opt"); done
+  else DETAIL_LINES+=("  (no especificados)"); fi
+  DETAIL_LINES+=("" "DESCRIPCIÓN")
+  append_wrapped "${desc:-Sin descripción.}" '  '
+  DETAIL_LINES+=("" "OPCIONES, COMANDOS Y ATAJOS")
+  if ((${#options[@]})); then
+    for opt in "${options[@]}"; do
+      append_wrapped "$(jq -r '.option' <<<"$opt")" '  '
+      append_wrapped "$(jq -r '.description' <<<"$opt")" '    '
+      DETAIL_LINES+=("")
+    done
+  else DETAIL_LINES+=("  (sin opciones)"); fi
+  while :; do
+    if ! screen_start; then read_key; continue; fi
+    header "$title" "Ficha de la herramienta"
+    visible=$((ROWS-9)); ((visible>0)) || visible=1
+    maxscroll=$((${#DETAIL_LINES[@]}-visible)); ((maxscroll<0)) && maxscroll=0
+    ((scroll>maxscroll)) && scroll=$maxscroll
+    for ((i=0; i<visible && scroll+i<${#DETAIL_LINES[@]}; i++)); do
+      opt="${DETAIL_LINES[scroll+i]}"
+      if [[ "$opt" == 'PAQUETES INSTALADOS' || "$opt" == 'DESCRIPCIÓN' || "$opt" == 'OPCIONES, COMANDOS Y ATAJOS' ]]; then
+        line "$((7+i))" 3 "$opt" "$BLUE$BOLD"
+      else
+        line "$((7+i))" 3 "$opt" "$GRAY"
+      fi
+    done
+    line 5 3 "[e] Editar herramienta" "$RED$BOLD"
+    footer "↑↓ desplazarse · e editar · BACK volver · ESC/q salir"
+    read_key
+    case "$KEY" in
+      BACKSPACE) return 0;;
+      q|Q|QUIT|ESC) return 1;;
+      e|E) load_editor "$file"; if editor; then scroll=0; DETAIL_EDITED=1; break; fi;;
+      UP) ((scroll>0)) && ((scroll--));;
+      DOWN) ((scroll<maxscroll)) && ((scroll++));;
+      PGUP) scroll=$((scroll-visible)); ((scroll<0)) && scroll=0;;
+      PGDOWN) scroll=$((scroll+visible)); ((scroll>maxscroll)) && scroll=$maxscroll;;
+    esac
+  done
+  done
+}
+
+# Diálogo de edición: campos de una línea o multilínea.
+# Reutiliza REPLY / INPUT_ACCEPTED.
+input_text() {
+  local label="$1" value="$2" pos="${#2}" view=0 width show cursorchar multiline=${3:-0} top=0 row col i visible rest part before start end target
+  INPUT_ACCEPTED=0
+  while :; do
+    if ! screen_start; then read_key; continue; fi
+    header "$label" 'Introduce el texto y pulsa ENTER para confirmar.'
+    width=$((COLS-9)); ((width>=8)) || width=8
+    if ((multiline)); then
+      local -a lines=() starts=()
+      rest="$value"; start=0; row=0; col=0
+      while :; do
+        part="${rest%%$'\n'*}"
+        while ((${#part}>=width)); do
+          starts+=("$start"); lines+=("${part:0:width}")
+          ((start+=width)); part="${part:width}"
+        done
+        starts+=("$start"); lines+=("$part")
+        ((start+=${#part}+1))
+        [[ "$rest" == *$'\n'* ]] || break
+        rest="${rest#*$'\n'}"
+      done
+      for ((i=0;i<${#starts[@]};i++)); do
+        ((starts[i]<=pos)) && row=$i
+      done
+      col=$((pos-starts[row])); visible=$((ROWS-13))
+      ((row<top)) && top=$row
+      ((row>=top+visible)) && top=$((row-visible+1))
+      for ((i=0;i<visible && top+i<${#lines[@]};i++)); do
+        line "$((8+i))" 3 "${lines[top+i]}" "$FG$BOLD"
+      done
+      line "$((ROWS-5))" 3 "Caracteres: ${#value} · Línea visual: $((row+1))/${#lines[@]}" "$DARKGRAY"
+      line "$((ROWS-4))" 3 'Nueva línea: Shift+Enter / Alt+Enter / Ctrl+N' "$BLUE"
+      line "$((ROWS-3))" 3 'Ctrl+V y q: escribir q literal · Ctrl+U: vaciar' "$DARKGRAY"
+      footer 'ENTER aceptar · BACK borrar · ↑↓ mover · ESC/q salir'
+      printf '\e[?25h\e[%d;%dH' "$((8+row-top))" "$((3+col))"
+    else
+    ((pos < view)) && view=$pos
+    ((pos >= view+width)) && view=$((pos-width+1))
+    show="${value:view:width}"
+    line 8 3 "${show}" "$FG$BOLD"
+    line 10 3 "Caracteres: ${#value}" "$DARKGRAY"
+    footer 'ENTER aceptar · BACK borrar · Ctrl+W borrar · ESC/q salir'
+    line 11 3 'Ctrl+V y q: escribir q literal · Ctrl+U: vaciar' "$DARKGRAY"
+    printf '\e[?25h\e[%d;%dH' 8 "$((3+pos-view))"
+    fi
+    read_key
+    printf '\e[?25l'
+    case "$KEY" in
+      ENTER) REPLY="$value"; INPUT_ACCEPTED=1; return 0;;
+      BACKSPACE|ERASE) if ((pos>0)); then value="${value:0:pos-1}${value:pos}"; ((pos--)); fi;;
+      DELETE) if ((pos<${#value})); then value="${value:0:pos}${value:pos+1}"; fi;;
+      LEFT) ((pos>0)) && ((pos--));;
+      RIGHT) ((pos<${#value})) && ((pos++));;
+      HOME) pos=0;; END) pos=${#value};;
+      LITERAL_q|LITERAL_Q) value="${value:0:pos}${KEY#LITERAL_}${value:pos}"; ((pos++));;
+      CTRL_U) value=''; pos=0; view=0;;
+      NEWLINE) if ((multiline)); then value="${value:0:pos}"$'\n'"${value:pos}"; ((pos++)); fi;;
+      UP|DOWN) if ((multiline)); then
+        target=$row; if [[ "$KEY" == UP ]]; then ((target--)); else ((target++)); fi
+        if ((target>=0 && target<${#lines[@]})); then
+          ((col>${#lines[target]})) && col=${#lines[target]}
+          pos=$((starts[target]+col))
+        fi
+      fi;;
+      TAB|PGUP|PGDOWN) ;;
+      *) if [[ ${#KEY} -eq 1 && "$KEY" != $'\x00' && "$KEY" != $'\x03' ]]; then
+           value="${value:0:pos}${KEY}${value:pos}"; ((pos++))
+         fi;;
+    esac
+  done
+}
+
+load_editor() {
+  local file="$1"
+  EDITOR_FILE="$file"
+  EDITOR_TITLE="$(jq -r '.title' "$file")"
+  EDITOR_PACKAGES="$(jq -r '(.packages // []) | join(", ")' "$file")"
+  IFS= read -r -d '' EDITOR_DESCRIPTION < <(jq -j '.description // "", "\u0000"' "$file")
+  mapfile -d '' -t OPTION_KEYS < <(jq -j '.options[]? | .option, "\u0000"' "$file")
+  mapfile -d '' -t OPTION_DESCRIPTIONS < <(jq -j '.options[]? | .description, "\u0000"' "$file")
+}
+
+new_editor() {
+  EDITOR_FILE=''
+  EDITOR_TITLE="$1"
+  EDITOR_PACKAGES=''
+  EDITOR_DESCRIPTION=''
+  OPTION_KEYS=()
+  OPTION_DESCRIPTIONS=()
+}
+
+write_editor() {
+  local path="$EDITOR_FILE" tmp slug suffix=2 p val i
+  local packages_json='[]' options_json='[]' output
+  trim "$EDITOR_TITLE"; EDITOR_TITLE="$REPLY"
+  [[ -n "$EDITOR_TITLE" ]] || { MESSAGE='El título no puede estar vacío.'; return 1; }
+  load_tools
+  for ((i=0; i<${#TOOL_PATHS[@]}; i++)); do
+    if [[ "${TOOL_TITLES[i],,}" == "${EDITOR_TITLE,,}" && "${TOOL_PATHS[i]}" != "$EDITOR_FILE" ]]; then
+      MESSAGE='Ya existe una herramienta con este nombre.'
+      return 1
+    fi
+  done
+  IFS=',' read -r -a items <<< "$EDITOR_PACKAGES"
+  for p in "${items[@]}"; do
+    trim "$p"; val="$REPLY"
+    [[ -z "$val" ]] && continue
+    packages_json="$(jq -c --arg x "$val" '. + [$x]' <<< "$packages_json")" || return 1
+  done
+  for ((i=0; i<${#OPTION_KEYS[@]}; i++)); do
+    options_json="$(jq -c --arg option "${OPTION_KEYS[i]}" \
+      --arg description "${OPTION_DESCRIPTIONS[i]}" \
+      '. + [{option: $option, description: $description}]' <<< "$options_json")" || return 1
+  done
+  output="$(jq -n --arg title "$EDITOR_TITLE" \
+    --arg description "$EDITOR_DESCRIPTION" \
+    --argjson packages "$packages_json" \
+    --argjson options "$options_json" \
+    '{title:$title, packages:$packages, description:$description, options:$options}')" || return 1
+  if [[ -z "$path" ]]; then
+    slugify "$EDITOR_TITLE"; slug="$REPLY"
+    path="$DATA_DIR/$slug.json"
+    while [[ -e "$path" ]]; do
+      path="$DATA_DIR/$slug-$suffix.json"
+      ((suffix++))
+    done
+  fi
+  tmp="$(mktemp "$DATA_DIR/.terminal-knowledge.XXXXXXXX")" || { MESSAGE='No se pudo crear el archivo temporal.'; return 1; }
+  if ! printf '%s\n' "$output" > "$tmp" || ! mv -f -- "$tmp" "$path"; then
+    rm -f -- "$tmp"; MESSAGE='No se pudo guardar el JSON.'; return 1
+  fi
+  EDITOR_FILE="$path"; MESSAGE='Ficha guardada.'
+  return 0
+}
+
+option_editor() {
+  local index="$1" key='' description='' selected=0 change='' action
+  if ((index>=0)); then key="${OPTION_KEYS[index]}"; description="${OPTION_DESCRIPTIONS[index]}"; fi
+  while :; do
+    if ! screen_start; then read_key; continue; fi
+    header 'Editar opción / atajo' "${EDITOR_TITLE}"
+    local -a labels=("Opción: $key" "Descripción: $description" 'Guardar opción' 'Eliminar opción' 'Cancelar')
+    local n
+    for ((n=0; n<${#labels[@]}; n++)); do
+      if ((n==3 && index<0)); then continue; fi
+      if ((n==selected)); then line "$((7+n))" 3 "▸ ${labels[n]}" "$BLUE$BOLD"
+      else line "$((7+n))" 3 "  ${labels[n]}" "$GRAY"; fi
+    done
+    footer '↑↓ elegir  ·  ENTER editar  ·  BACK volver  ·  ESC/q salir'
+    read_key
+    case "$KEY" in
+      BACKSPACE) return 1;;
+      q|Q|QUIT|ESC) return 1;;
+      UP) ((selected>0)) && ((selected--)); ((index<0 && selected==3)) && selected=2;;
+      DOWN) ((selected<4)) && ((selected++)); ((index<0 && selected==3)) && selected=4;;
+      ENTER)
+        case "$selected" in
+          0) input_text 'Opción o atajo' "$key" 1 && key="$REPLY";;
+          1) input_text 'Descripción de la opción' "$description" 1 && description="$REPLY";;
+          2)
+            trim "$key"; key="$REPLY"
+            if [[ -z "$key" ]]; then MESSAGE='Escribe un nombre de opción antes de guardar.'; continue; fi
+            if ((index<0)); then OPTION_KEYS+=("$key"); OPTION_DESCRIPTIONS+=("$description")
+            else OPTION_KEYS[index]="$key"; OPTION_DESCRIPTIONS[index]="$description"; fi
+            MESSAGE='Opción actualizada. Guarda la ficha para persistir.'
+            return 0;;
+          3)
+            if ((index>=0)); then
+              OPTION_KEYS=("${OPTION_KEYS[@]:0:index}" "${OPTION_KEYS[@]:index+1}")
+              OPTION_DESCRIPTIONS=("${OPTION_DESCRIPTIONS[@]:0:index}" "${OPTION_DESCRIPTIONS[@]:index+1}")
+              MESSAGE='Opción eliminada. Guarda la ficha para persistir.'
+              return 0
+            fi;;
+          4) return 1;;
+        esac;;
+    esac
+  done
+}
+
+options_menu() {
+  local selected=0 offset=0 visible i label
+  while :; do
+    if ! screen_start; then read_key; continue; fi
+    header 'Opciones y atajos' "${EDITOR_TITLE} — ${#OPTION_KEYS[@]} opción(es)"
+    visible=$((ROWS-10)); ((visible<1)) && visible=1
+    ((selected> ${#OPTION_KEYS[@]})) && selected=${#OPTION_KEYS[@]}
+    ((selected<offset)) && offset=$selected
+    ((selected>=offset+visible)) && offset=$((selected-visible+1))
+    for ((i=0; i<visible && offset+i<=${#OPTION_KEYS[@]}; i++)); do
+      if ((offset+i==0)); then label='+ Añadir opción'
+      else label="${OPTION_KEYS[offset+i-1]} — ${OPTION_DESCRIPTIONS[offset+i-1]}"; fi
+      if ((offset+i==selected)); then line "$((7+i))" 3 "▸ $label" "$BLUE$BOLD"
+      else line "$((7+i))" 3 "  $label" "$GRAY"; fi
+    done
+    footer '↑↓ seleccionar  ·  ENTER añadir/editar  ·  BACK volver  ·  ESC/q salir'
+    read_key
+    case "$KEY" in
+      BACKSPACE) return 0;;
+      q|Q|QUIT|ESC) return 1;;
+      UP) ((selected>0)) && ((selected--));;
+      DOWN) ((selected<${#OPTION_KEYS[@]})) && ((selected++));;
+      ENTER) if ((selected==0)); then option_editor -1; else option_editor "$((selected-1))"; fi;;
+    esac
+  done
+}
+
+editor() {
+  local selected=0 choice n
+  MESSAGE=''
+  while :; do
+    if ! screen_start; then read_key; continue; fi
+    header 'Añadir / editar herramienta' "${EDITOR_FILE:+Editando: ${EDITOR_FILE##*/}}"
+    local -a labels=("Título: $EDITOR_TITLE" \
+      "Paquetes instalados: ${EDITOR_PACKAGES:-—}" \
+      "Descripción: ${EDITOR_DESCRIPTION:-—}" \
+      "Opciones y atajos (${#OPTION_KEYS[@]})" \
+      'Guardar ficha' \
+      'Cancelar')
+    for ((n=0; n<${#labels[@]}; n++)); do
+      if ((selected==n)); then line "$((7+n*2))" 3 "▸ ${labels[n]}" "$BLUE$BOLD"
+      else line "$((7+n*2))" 3 "  ${labels[n]}" "$GRAY"; fi
+    done
+    msg_line
+    footer '↑↓ seleccionar  ·  ENTER editar  ·  BACK volver  ·  ESC/q salir'
+    read_key
+    MESSAGE=''
+    case "$KEY" in
+      BACKSPACE) return 1;;
+      q|Q|QUIT|ESC) return 1;;
+      UP) ((selected>0)) && ((selected--));;
+      DOWN) ((selected<5)) && ((selected++));;
+      ENTER)
+        case "$selected" in
+          0) input_text 'Título de herramienta' "$EDITOR_TITLE" && EDITOR_TITLE="$REPLY";;
+          1) input_text 'Paquetes instalados (separados por comas)' "$EDITOR_PACKAGES" && EDITOR_PACKAGES="$REPLY";;
+          2) input_text 'Breve descripción' "$EDITOR_DESCRIPTION" 1 && EDITOR_DESCRIPTION="$REPLY";;
+          3) options_menu;;
+          4) if write_editor; then return 0; fi;;
+          5) return 1;;
+        esac;;
+    esac
+  done
+}
+
+search_menu() {
+  local mode="$1" query='' selected=0 index i visible offset=0 result term hint editing=1
+  MESSAGE=''
+  while :; do
+    filter_tools "$query"
+    ((selected >= ${#MATCHES[@]})) && selected=$((${#MATCHES[@]}-1))
+    ((selected<0)) && selected=0
+    if ! screen_start; then read_key; continue; fi
+    if [[ "$mode" == 'manage' ]]; then
+      header 'Añadir / editar herramienta' 'Busca una ficha o escribe un nombre nuevo.'
+    else
+      header 'Consultar herramientas' 'Resultados actualizados mientras escribes.'
+    fi
+    # En búsquedas largas mantenemos visible el final del texto escrito.
+    local available=$((COLS-14))
+    ((available<1)) && available=1
+    local view=0
+    ((${#query}>available)) && view=$((${#query}-available))
+    line 7 3 "Buscar: ${query:view}" "$FG$BOLD"
+    if ((${#MATCHES[@]})); then
+      line 9 3 "Coincidencias (${#MATCHES[@]}):" "$DARKGRAY"
+    elif [[ "$mode" == 'manage' && -n "$query" ]]; then
+      line 10 3 'Sin coincidencias: ENTER crea una ficha nueva.' "$BLUE"
+    else
+      line 10 3 'No hay coincidencias.' "$DARKGRAY"
+    fi
+    visible=$((ROWS-15)); ((visible<1)) && visible=1
+    ((selected<offset)) && offset=$selected
+    ((selected>=offset+visible)) && offset=$((selected-visible+1))
+    for ((i=0; i<visible && offset+i<${#MATCHES[@]}; i++)); do
+      index=${MATCHES[offset+i]}
+      if ((selected==offset+i)); then
+        line "$((11+i))" 3 "▸ ${TOOL_TITLES[index]}" "$BLUE$BOLD"
+      else
+        line "$((11+i))" 3 "  ${TOOL_TITLES[index]}" "$GRAY"
+      fi
+    done
+    if ((${#MATCHES[@]}>0)); then
+      hint="TAB completa: ${TOOL_TITLES[MATCHES[selected]]}"
+      line "$((ROWS-4))" 3 "$hint" "$DARKGRAY"
+    fi
+    if ((editing)); then
+      footer '↑↓ TAB ENTER · BACK borrar · ESC/q salir'
+    else
+      footer '↑↓ ENTER · BACK volver · escribe para editar · ESC/q salir'
+    fi
+    line 8 3 'Ctrl+V y q: escribir q literal · Ctrl+U: vaciar' "$DARKGRAY"
+    if ((editing)); then printf '\e[?25h\e[7;%dH' "$((11+${#query}-view))"; fi
+    read_key
+    printf '\e[?25l'
+    case "$KEY" in
+      BACKSPACE)
+        if ((!editing)); then return 0; fi
+        if ((${#query}>0)); then query="${query:0:${#query}-1}"; selected=0; offset=0; fi;;
+      QUIT|ESC|q|Q) return 1;;
+      UP) ((${#MATCHES[@]}>0 && selected>0)) && ((selected--));;
+      DOWN) ((${#MATCHES[@]}>0 && selected+1<${#MATCHES[@]})) && ((selected++));;
+      ERASE) editing=1; if ((${#query}>0)); then query="${query:0:${#query}-1}"; selected=0; offset=0; fi;;
+      LITERAL_q|LITERAL_Q) editing=1; query+="${KEY#LITERAL_}"; selected=0; offset=0;;
+      CTRL_U) editing=1; query=''; selected=0; offset=0;;
+      TAB) editing=1; if ((${#MATCHES[@]}>0)); then query="${TOOL_TITLES[MATCHES[selected]]}"; selected=0; offset=0; fi;;
+      ENTER)
+        editing=0
+        if ((${#MATCHES[@]}==0)); then
+          if [[ "$mode" == manage && -n "$query" ]]; then
+            new_editor "$query"
+            if editor; then load_tools; query="$EDITOR_TITLE"; fi
+          fi
+        elif ((${#MATCHES[@]}==1)); then
+          index=${MATCHES[0]}
+          if [[ "$mode" == manage ]]; then
+            load_editor "${TOOL_PATHS[index]}"
+            if editor; then load_tools; query="$EDITOR_TITLE"; fi
+          else
+            show_detail "${TOOL_PATHS[index]}" 'volver a la búsqueda'
+            load_tools
+          fi
+        else
+          # ENTER con múltiples coincidencias abre la lista filtrada.
+          local -a copy=("${MATCHES[@]}")
+          while select_tool_list 'Resultados de la búsqueda' copy; do
+            index="$VALUE_RESULT"
+            if [[ "$mode" == manage ]]; then
+              load_editor "${TOOL_PATHS[index]}"
+              if editor; then load_tools; query="$EDITOR_TITLE"; break; fi
+            else
+              DETAIL_EDITED=0
+              show_detail "${TOOL_PATHS[index]}" 'volver a los resultados'
+              if ((DETAIL_EDITED)); then load_tools; break; fi
+            fi
+          done
+        fi;;
+      LEFT|RIGHT|HOME|END|PGUP|PGDOWN|RESIZE) ;;
+      *) if [[ ${#KEY} -eq 1 && "$KEY" != $'\x03' ]]; then
+        editing=1; query+="$KEY"; selected=0; offset=0
+      fi;;
+    esac
+  done
+}
+
+# Git: una rama por dispositivo. Las operaciones usan el repositorio del script.
+git_repo() { git -C "$SCRIPT_DIR" "$@"; }
+git_ready() { command -v git >/dev/null && git_repo rev-parse --is-inside-work-tree >/dev/null 2>&1; }
+git_choose() {
+  local title="$1" subtitle="$2"; shift 2
+  local -a items=("$@")
+  local selected=0 offset=0 i visible
+  while :; do
+    if ! screen_start; then read_key; continue; fi
+    header "$title" "$subtitle"
+    visible=$((ROWS-10))
+    ((selected<offset)) && offset=$selected
+    ((selected>=offset+visible)) && offset=$((selected-visible+1))
+    for ((i=0;i<visible && offset+i<${#items[@]};i++)); do
+      if ((offset+i==selected)); then line "$((7+i))" 3 "▸ ${items[offset+i]}" "$BLUE$BOLD"
+      else line "$((7+i))" 3 "  ${items[offset+i]}" "$GRAY"; fi
+    done
+    footer '↑↓ seleccionar · ENTER aceptar · BACK volver · ESC/q salir'
+    read_key
+    case "$KEY" in
+      UP) ((selected>0)) && ((selected--));;
+      DOWN) ((selected+1<${#items[@]})) && ((selected++));;
+      ENTER) GIT_CHOICE=$selected; return 0;;
+      BACKSPACE) return 1;;
+      ESC|q|Q) return 1;;
+    esac
+  done
+}
+
+# No incluir archivos ajenos a la biblioteca ni resolver conflictos automáticamente.
+git_commit_data() {
+  if [[ -n $(git_repo diff --name-only --diff-filter=U) ]]; then
+    echo 'Hay conflictos pendientes. Resuélvelos manualmente antes de continuar.'; return 1
+  fi
+  git_repo add -A -- data/ || return 1
+  if ! git_repo diff --cached --quiet -- data/; then
+    git_repo commit --only -m "Actualizar fichas ($(hostname))" -- data/ || return 1
+  fi
+}
+git_clean() {
+  if [[ -n $(git_repo status --porcelain) ]]; then
+    echo 'Hay cambios fuera de las fichas. Guárdalos o resuélvelos manualmente primero.'; return 1
+  fi
+}
+git_publish() {
+  local branch="$1" mode="$2"
+  [[ $(git_repo branch --show-current) == "$branch" && "$branch" != main ]] || return 1
+  git_repo remote get-url origin >/dev/null || return 1
+  git_commit_data || return 1
+  if [[ "$mode" == push ]]; then
+    git_repo push -u origin "$branch"; return $?
+  fi
+  git_clean || return 1
+  git_repo fetch origin || return 1
+  git_repo rev-parse --verify refs/remotes/origin/main >/dev/null || return 1
+  # Integrar primero cualquier cambio remoto de la propia rama.
+  if git_repo show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    git_repo merge --no-edit "origin/$branch" || return 1
+  fi
+  if git_repo show-ref --verify --quiet refs/heads/main; then
+    git_repo switch main || return 1
+    git_repo merge --ff-only origin/main || return 1
+  else
+    git_repo switch -c main --track origin/main || return 1
+  fi
+  git_repo switch "$branch" || return 1
+  git_repo merge --no-edit main || return 1
+  [[ "$mode" == update ]] && return 0
+  git_repo push -u origin "$branch" || return 1
+  git_repo switch main || return 1
+  git_repo merge --no-edit "$branch" || return 1
+  git_repo push origin main || { git_repo switch "$branch"; return 1; }
+  git_repo switch "$branch"
+}
+
+# Mostrar la salida real de Git y permitir autenticación SSH/HTTPS.
+git_run_visible() {
+  local status
+  terminal_restore
+  "$@"; status=$?
+  if ((status==0)); then printf '\nOperación completada.\n';
+  else printf '\nOperación detenida (código %s). Revisa la salida y git status. No se ha forzado ningún push.\n' "$status"; fi
+  printf 'Pulsa ENTER para continuar...'; IFS= read -r _
+  terminal_setup
+  load_tools
+  return "$status"
+}
+git_switch_device() {
+  local branch="$1" create="$2"
+  if [[ "$create" == no && $(git_repo branch --show-current) != "$branch" ]]; then
+    if [[ -n $(git_repo status --porcelain -- data/) ]]; then
+      echo "Hay fichas modificadas: publica primero en la rama actual o crea una nueva rama."; return 1
+    fi
+  fi
+  if [[ "$create" == yes ]]; then
+    git_repo check-ref-format --branch "$branch" >/dev/null || return 1
+    git_repo switch -c "$branch"
+  elif git_repo show-ref --verify --quiet "refs/heads/$branch"; then
+    git_repo switch "$branch"
+  else
+    git_repo switch -c "$branch" --track "origin/$branch"
+  fi
+}
+git_sections() {
+  local current="$1" selected=0 i
+  local -a items=('Usar una rama ya existente' 'Crear una nueva rama' 'Actualizar rama en base al repositorio remoto' 'Subir mis cambios al repositorio remoto')
+  local -a positions=(9 10 14 15)
+  while :; do
+    if ! screen_start; then read_key; continue; fi
+    header 'Registrar cambios en rama' "Rama actual: ${current:-HEAD separado}"
+    line 8 3 'Subir los cambios a local' "$RED$BOLD"
+    line 13 3 'Actualizar en base al repositorio remoto' "$RED$BOLD"
+    for i in "${!items[@]}"; do
+      if ((i==selected)); then line "${positions[i]}" 3 "▸ ${items[i]}" "$BLUE$BOLD"
+      else line "${positions[i]}" 3 "  ${items[i]}" "$GRAY"; fi
+    done
+    footer '↑↓ seleccionar · ENTER aceptar · BACK volver · ESC/q salir'
+    read_key
+    case "$KEY" in
+      UP) ((selected>0)) && ((selected--));;
+      DOWN) ((selected<3)) && ((selected++));;
+      ENTER) GIT_CHOICE=$selected; return 0;;
+      BACKSPACE|ESC|q|Q) return 1;;
+    esac
+  done
+}
+git_menu() {
+  local branch current name i
+  local -a branches
+  if ! git_ready; then
+    git_choose 'Registrar cambios en rama' 'No hay un repositorio Git disponible.' 'Volver'; return 1
+  fi
+  while :; do
+    current=$(git_repo branch --show-current)
+    git_sections "$current" || return 1
+    i=$GIT_CHOICE
+    case "$i" in
+      0) branches=()
+         while IFS= read -r name; do
+           [[ -n "$name" && "$name" != main && "$name" != HEAD ]] || continue
+           for branch in "${branches[@]}"; do [[ "$branch" == "$name" ]] && continue 2; done
+           branches+=("$name")
+         done < <(git_repo for-each-ref --format='%(refname:short)' refs/heads; git_repo for-each-ref --format='%(refname:strip=3)' refs/remotes/origin)
+         git_choose 'Usar una rama ya existente' 'Selecciona el dispositivo (o actualiza la lista)' "${branches[@]}" 'Actualizar ramas remotas (fetch)' || continue
+         if ((GIT_CHOICE==${#branches[@]})); then git_run_visible git_repo fetch origin; continue; fi
+         branch=${branches[GIT_CHOICE]}
+         git_run_visible git_switch_device "$branch" no || continue
+         git_run_visible git_publish "$branch" push && return 0;;
+      1) input_text 'Nombre de la nueva rama' "$(hostname)" || continue
+         branch=$REPLY; [[ -n "$branch" && "$branch" != main ]] || continue
+         git_run_visible git_switch_device "$branch" yes || continue
+         git_run_visible git_publish "$branch" push && return 0;;
+      2|3) if [[ -z "$current" || "$current" == main ]]; then
+             git_choose 'Registrar cambios en rama' 'Selecciona o crea primero una rama de dispositivo.' 'Volver'; continue
+           fi
+           if ((i==2)); then git_run_visible git_publish "$current" update && return 0
+           else git_run_visible git_publish "$current" sync && return 0; fi;;
+    esac
+  done
+}
+
+# La confirmación no llama recursivamente a sí misma.
+EXIT_DIALOG=0
+request_exit() {
+  local selected=0
+  EXIT_DIALOG=1
+  while :; do
+    if ! screen_start; then read_key; continue; fi
+    header '¿Quieres guardar cambios?' 'Las fichas ya guardadas en JSON se conservan aunque elijas No.'
+    center_line 8 'Los campos sin Guardar ficha no se publicarán.' "$DARKGRAY"
+    center_line "$((ROWS/2-2))" '¿Registrar cambios en Git antes de salir?' "$FG"
+    if ((selected==0)); then
+      center_line "$((ROWS/2))" '▸ No     Sí' "$BLUE$BOLD"
+    else
+      center_line "$((ROWS/2))" '  No   ▸ Sí' "$BLUE$BOLD"
+    fi
+    footer 'y sí · n no · ←→ seleccionar · ENTER confirmar · BACK cancelar'
+    read_key
+    case "$KEY" in
+      y|Y) selected=1; break;;
+      n|N|ESC|q|Q) exit 0;;
+      LEFT|RIGHT|UP|DOWN) selected=$((1-selected));;
+      ENTER) ((selected)) || exit 0; break;;
+      BACKSPACE) EXIT_DIALOG=0; KEY=RESIZE; return 0;;
+    esac
+  done
+  if git_menu; then exit 0; fi
+  EXIT_DIALOG=0; KEY=RESIZE
+}
+
+home_menu() {
+  local selected=0 i
+  local -a choices=('Consultar herramientas' 'Añadir / editar herramienta' 'Registrar cambios en rama' 'Salir')
+  while :; do
+    if ! screen_start; then read_key; continue; fi
+    local title_rows=3 split=0 start menu_y spacing=2 height
+    if ((COLS<75)); then title_rows=7; split=1; fi
+    if [[ ${TK_LARGE_HEADERS:-1} == 0 ]] || ((ROWS<28 && split)); then title_rows=1; split=0; fi
+    ((ROWS<29)) && spacing=1
+    height=$((title_rows+8+(${#choices[@]}-1)*spacing))
+    start=$(((ROWS-2-height)/2+1)); ((start<1)) && start=1
+    if ((title_rows==1)); then center_line "$start" 'TERMINAL KNOWLEDGE' "$RED$BOLD"
+    elif ((split)); then
+      block_title "$start" 'TERMINAL'
+      block_title "$((start+4))" 'KNOWLEDGE'
+    else block_title "$start" 'TERMINAL KNOWLEDGE'; fi
+    center_line "$((start+title_rows+1))" "Cristina's knowledge" "$RED$BOLD"
+    center_line "$((start+title_rows+3))" 'Tu biblioteca de comandos Linux' "$BLUE"
+    center_line "$((start+title_rows+4))" "${#TOOL_TITLES[@]} fichas guardadas en JSON" "$DARKGRAY"
+    menu_y=$((start+title_rows+7))
+    for ((i=0; i<${#choices[@]}; i++)); do
+      if ((i==selected)); then center_line "$((menu_y+i*spacing))" "▸ ${choices[i]}" "$BLUE$BOLD"
+      else center_line "$((menu_y+i*spacing))" "  ${choices[i]}" "$GRAY"; fi
+    done
+    center_line "$((ROWS-1))" '↑↓ seleccionar · ENTER entrar · ESC/q salir' "$GRAY"
+    read_key
+    case "$KEY" in
+      BACKSPACE) :;;
+      UP) ((selected>0)) && ((selected--));;
+      DOWN) ((selected+1<${#choices[@]})) && ((selected++));;
+      ENTER)
+        case "$selected" in
+          0) load_tools; search_menu search;;
+          1) load_tools; search_menu manage;;
+          2) git_menu;;
+          3) request_exit;;
+        esac
+        load_tools;;
+    esac
+  done
+}
+
+main() {
+  local format='' tool='' output=''
+  case "${1:-}" in
+    '') (($#==0)) || fatal "Argumento incorrecto. Prueba --help";;
+    -h|--help) (($#==1)) || fatal 'Uso: --help'; usage; exit 0;;
+    -l|--list)
+      (($#==1)) || fatal 'Uso: --list'
+      check_deps; mkdir -p -- "$DATA_DIR"; load_tools
+      if ((${#TOOL_TITLES[@]}==0)); then printf 'No hay herramientas.\n'; fi
+      printf '%s\n' "${TOOL_TITLES[@]}"
+      exit 0;;
+    -c|--convert)
+      (($#>=3)) || fatal 'Uso: --convert md|pdf "nombre-herramienta" [--output fichero]'
+      format="$2"; tool="$3"; shift 3
+      if (($#>0)); then
+        (($#==2)) && [[ "$1" == '-o' || "$1" == '--output' ]] || fatal 'Se esperaba --output fichero'
+        output="$2"
+      fi
+      check_deps; mkdir -p -- "$DATA_DIR" "$EXPORT_DIR"
+      convert_tool "$format" "$tool" "$output"
+      exit 0;;
+    *) fatal "Argumento desconocido: $1. Prueba --help";;
+  esac
+  check_deps
+  mkdir -p -- "$DATA_DIR" "$EXPORT_DIR" || fatal 'No se pueden crear data/ o exports/.'
+  load_tools
+  terminal_setup
+  home_menu
+}
+
+main "$@"
