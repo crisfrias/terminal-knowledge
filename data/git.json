@@ -32,6 +32,42 @@
     {
       "option": "git reset --hard HEAD~1",
       "description": "Eliminar commit y deshacer cambios desde el último commit guardado"
+    },
+    {
+      "option": "git show <commit>",
+      "description": "Inspeccionar commit"
+    },
+    {
+      "option": "git restore <fichero>",
+      "description": "Eliminar cambios no pusheados a un fichero"
+    },
+    {
+      "option": "git restore --staged <fichero>",
+      "description": "Eliminar fichero de cambios registrados (desregistrarlo) para no commitearlo"
+    },
+    {
+      "option": "git diff --staged",
+      "description": "Ver cambios entre el último commit y commit actual"
+    },
+    {
+      "option": "git remote set-url origin <nombre_repo_que_contiene_el_fork>",
+      "description": "Hacer un fork de git cambiando el fichero de config: upstream (repo original) y origin (mi repo)"
+    },
+    {
+      "option": "git log --graph",
+      "description": "Ver historial de commits en forma de grafo (algo más visual)"
+    },
+    {
+      "option": "git merge <branch>",
+      "description": "Integrar cambios de <branch> a la rama actual"
+    },
+    {
+      "option": "git merge --abort",
+      "description": "Cancelar el merge y volver al estado anterior"
+    },
+    {
+      "option": "git push -u origin <branch>",
+      "description": "Hacer el primer commit de <branch>"
     }
   ]
 }
