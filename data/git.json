@@ -1,0 +1,8 @@
+{
+  "title": "git",
+  "packages": [
+    "libc6 libcurl3t64-gnutls libexpat1 libpcre2-8-0 zlib1g perl liberror-perl git-man"
+  ],
+  "description": "Protocolo de control de versiones",
+  "options": []
+}
