@@ -1,0 +1,18 @@
+{
+  "title": "bash",
+  "packages": [
+    "libc6",
+    "libtinfo6",
+    "base-files (i386)",
+    "debianutils (i386)",
+    "bash-completion",
+    "bash-doc"
+  ],
+  "description": "Lenguaje de shell más utilizados para sistemas basados en Linux",
+  "options": [
+    {
+      "option": "$PATH",
+      "description": "Es la variable donde el sistema busca ejecutables. Si hay un ejecutable dentro de una carpeta ubicada en PATH, lo ejecutará sin poner la ruta absoluta o relativa desde terminal"
+    }
+  ]
+}
