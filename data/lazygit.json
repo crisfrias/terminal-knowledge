@@ -13,6 +13,14 @@
     {
       "option": "TAB/1-2-3-4-5",
       "description": "Saltar entre pantallas"
+    },
+    {
+      "option": "+",
+      "description": "Extender pantalla actual: va desde media a completa"
+    },
+    {
+      "option": "ESC/ENTER",
+      "description": "Salir/Entrar más en detalle"
     }
   ]
 }
