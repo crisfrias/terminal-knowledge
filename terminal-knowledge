@@ -50,7 +50,7 @@ TECLAS:
   ESC / q                  Preguntar si guardar cambios y salir (q solo en navegación).
   BACK (Retroceso)         Borrar al escribir; volver en navegación.
   Ctrl+W                   Borrar carácter anterior al escribir.
-  q / Q                    Letras normales en campos de texto y búsqueda activa.
+  q / Q                    Letras normales al escribir. Q nunca solicita salida.
   e                        Editar la ficha abierta.
   TAB                      Completar con la sugerencia resaltada.
   RePág / AvPág            Desplazarse en la ficha.
@@ -337,10 +337,15 @@ read_key() {
   elif [[ "$KEY" == $'\x15' ]]; then KEY='CTRL_U'
   elif [[ -z "$KEY" || "$KEY" == $'\r' ]]; then KEY='ENTER'
   fi
+  # Las letras de edición se devuelven antes de procesar atajos globales.
+  if ((text_mode)) && [[ "$KEY" == q || "$KEY" == Q ]]; then
+    KEY="LITERAL_$KEY"
+    return 0
+  fi
   if (( ! EXIT_DIALOG )); then
     case "$KEY" in
       ESC|QUIT) request_exit;;
-      q|Q) if ((!text_mode)); then request_exit; fi;;
+      q) request_exit;;
     esac
   fi
   return 0
@@ -377,7 +382,7 @@ select_tool_list() {
       DOWN) ((selected+1<${#entries[@]})) && ((selected++));;
       ENTER) if ((${#entries[@]}>0)); then VALUE_RESULT="${entries[selected]}"; return 0; fi;;
       BACKSPACE) return 1;;
-      q|Q|QUIT|ESC) return 1;;
+      q|QUIT|ESC) return 1;;
     esac
   done
 }
@@ -434,7 +439,7 @@ show_detail() {
     read_key
     case "$KEY" in
       BACKSPACE) return 0;;
-      q|Q|QUIT|ESC) return 1;;
+      q|QUIT|ESC) return 1;;
       e|E) load_editor "$file"; if editor; then scroll=0; DETAIL_EDITED=1; break; fi;;
       UP) ((scroll>0)) && ((scroll--));;
       DOWN) ((scroll<maxscroll)) && ((scroll++));;
@@ -599,7 +604,7 @@ option_editor() {
     read_key
     case "$KEY" in
       BACKSPACE) return 1;;
-      q|Q|QUIT|ESC) return 1;;
+      q|QUIT|ESC) return 1;;
       UP) ((selected>0)) && ((selected--)); ((index<0 && selected==3)) && selected=2;;
       DOWN) ((selected<4)) && ((selected++)); ((index<0 && selected==3)) && selected=4;;
       ENTER)
@@ -645,7 +650,7 @@ options_menu() {
     read_key
     case "$KEY" in
       BACKSPACE) return 0;;
-      q|Q|QUIT|ESC) return 1;;
+      q|QUIT|ESC) return 1;;
       UP) ((selected>0)) && ((selected--));;
       DOWN) ((selected<${#OPTION_KEYS[@]})) && ((selected++));;
       ENTER) if ((selected==0)); then option_editor -1; else option_editor "$((selected-1))"; fi;;
@@ -675,7 +680,7 @@ editor() {
     MESSAGE=''
     case "$KEY" in
       BACKSPACE) return 1;;
-      q|Q|QUIT|ESC) return 1;;
+      q|QUIT|ESC) return 1;;
       UP) ((selected>0)) && ((selected--));;
       DOWN) ((selected<5)) && ((selected++));;
       ENTER)
@@ -746,7 +751,7 @@ search_menu() {
         if ((!editing)); then return 0; fi
         if ((${#query}>0)); then query="${query:0:${#query}-1}"; selected=0; offset=0; fi;;
       QUIT|ESC) return 1;;
-      q|Q) if ((editing)); then query+="$KEY"; selected=0; offset=0; fi;;
+      Q) editing=1; query+="$KEY"; selected=0; offset=0;;
       UP) ((${#MATCHES[@]}>0 && selected>0)) && ((selected--));;
       DOWN) ((${#MATCHES[@]}>0 && selected+1<${#MATCHES[@]})) && ((selected++));;
       ERASE) editing=1; if ((${#query}>0)); then query="${query:0:${#query}-1}"; selected=0; offset=0; fi;;
@@ -816,7 +821,7 @@ git_choose() {
       DOWN) ((selected+1<${#items[@]})) && ((selected++));;
       ENTER) GIT_CHOICE=$selected; return 0;;
       BACKSPACE) return 1;;
-      ESC|q|Q) return 1;;
+      ESC|q) return 1;;
     esac
   done
 }
@@ -929,7 +934,7 @@ git_confirm_discard() {
     read_key
     case "$KEY" in
       y|Y) return 0;;
-      n|N|BACKSPACE|ESC|q|Q) return 1;;
+      n|N|BACKSPACE|ESC|q) return 1;;
       LEFT|RIGHT|UP|DOWN) selected=$((1-selected));;
       ENTER) ((selected)); return $?;;
     esac
@@ -975,7 +980,7 @@ git_sections() {
       PGUP|PAGEUP) offset=$((offset-visible));;
       PGDOWN|PGDN|PAGEDOWN) offset=$((offset+visible));;
       ENTER) GIT_CHOICE=$selected; return 0;;
-      BACKSPACE|ESC|q|Q) return 1;;
+      BACKSPACE|ESC|q) return 1;;
     esac
   done
 }
@@ -1036,7 +1041,7 @@ request_exit() {
     read_key
     case "$KEY" in
       y|Y) selected=1; break;;
-      n|N|ESC|q|Q) exit 0;;
+      n|N|ESC|q) exit 0;;
       LEFT) selected=1;;
       RIGHT) selected=0;;
       UP|DOWN) selected=$((1-selected));;
