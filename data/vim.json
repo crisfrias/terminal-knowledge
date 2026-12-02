@@ -1,13 +1,38 @@
 {
   "title": "vim",
-  "packages": ["vim", "vim-runtime"],
+  "packages": [
+    "vim",
+    "vim-runtime"
+  ],
   "description": "Editor de texto modal para trabajar desde la terminal.",
   "options": [
-    {"option": "i", "description": "Entrar en modo inserción."},
-    {"option": "Esc", "description": "Volver al modo normal."},
-    {"option": "Ctrl+D", "description": "Desplazarse media pantalla hacia abajo en modo normal."},
-    {"option": ":w", "description": "Guardar los cambios."},
-    {"option": ":q!", "description": "Salir descartando los cambios."},
-    {"option": ":wq", "description": "Guardar y salir."}
+    {
+      "option": "i",
+      "description": "Entrar en modo inserción."
+    },
+    {
+      "option": "Esc",
+      "description": "Volver al modo normal."
+    },
+    {
+      "option": "Ctrl+D",
+      "description": "Desplazarse media pantalla hacia abajo en modo normal."
+    },
+    {
+      "option": ":w",
+      "description": "Guardar los cambios."
+    },
+    {
+      "option": ":q!",
+      "description": "Salir descartando los cambios."
+    },
+    {
+      "option": ":wq",
+      "description": "Guardar y salir."
+    },
+    {
+      "option": ":tabe <fichero>",
+      "description": "Abre otro fichero en formato de pestaña dentro del mismo terminal de vim"
+    }
   ]
 }
