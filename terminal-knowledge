@@ -889,24 +889,85 @@ git_switch_device() {
     git_repo switch -c "$branch" --track "origin/$branch"
   fi
 }
+# Restaurar el árbol y el índice al commit actual, sin mover HEAD.
+git_discard_changes() {
+  git_repo rev-parse --verify HEAD >/dev/null || return 1
+  local marker path
+  for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer; do
+    path=$(git_repo rev-parse --path-format=absolute --git-path "$marker") || return 1
+    if [[ -e "$path" ]]; then
+      echo 'Hay una operación Git pendiente. Finalízala o abórtala manualmente.'; return 1
+    fi
+  done
+  # Sin -x: conservar archivos ignorados. Sin doble -f: proteger repositorios anidados.
+  local root
+  root=$(git_repo rev-parse --show-toplevel) || return 1
+  if [[ "$root" != "$SCRIPT_DIR" ]]; then
+    echo 'El script debe estar en la raíz del repositorio para eliminar cambios.'; return 1
+  fi
+  git_repo reset --hard HEAD || return 1
+  git_repo clean -fd || return 1
+  git_repo status --short --untracked-files=all
+}
+git_confirm_discard() {
+  local selected=0
+  while :; do
+    if ! screen_start; then read_key; continue; fi
+    header 'Eliminar cambios no guardados' 'Esta operación no se puede deshacer desde el programa.'
+    center_line 8 'Se restaurará todo el repositorio al commit HEAD.' "$RED$BOLD"
+    center_line 10 'Se borrarán también archivos nuevos no ignorados.' "$GRAY"
+    center_line 11 'Los archivos ignorados y los commits se conservan.' "$GRAY"
+    if ((selected)); then center_line 14 '  No     ▸ Sí' "$BLUE$BOLD"
+    else center_line 14 '▸ No       Sí' "$BLUE$BOLD"; fi
+    footer 'y sí · n no · ←→ seleccionar · ENTER confirmar · BACK cancelar'
+    read_key
+    case "$KEY" in
+      y|Y) return 0;;
+      n|N|BACKSPACE|ESC|q|Q) return 1;;
+      LEFT|RIGHT|UP|DOWN) selected=$((1-selected));;
+      ENTER) ((selected)); return $?;;
+    esac
+  done
+}
 git_sections() {
-  local current="$1" selected=0 i
-  local -a items=('Usar una rama ya existente' 'Crear una nueva rama' 'Actualizar rama en base al repositorio remoto' 'Subir mis cambios al repositorio remoto')
-  local -a positions=(9 10 14 15)
+  local current="$1" selected=0 i offset=0 visible y status
+  local -a items=('Usar una rama ya existente' 'Crear una nueva rama' 'Actualizar rama en base al repositorio remoto' 'Subir mis cambios al repositorio remoto' 'Eliminar cambios no guardados')
+  local -a positions=(8 9 12 13)
+  local -a changes=()
   while :; do
     if ! screen_start; then read_key; continue; fi
     header 'Registrar cambios en rama' "Rama actual: ${current:-HEAD separado}"
-    line 8 3 'Subir los cambios a local' "$RED$BOLD"
-    line 13 3 'Actualizar en base al repositorio remoto' "$RED$BOLD"
-    for i in "${!items[@]}"; do
+    line 7 3 'Subir los cambios a local' "$RED$BOLD"
+    line 11 3 'Actualizar en base al repositorio remoto' "$RED$BOLD"
+    for i in "${!positions[@]}"; do
       if ((i==selected)); then line "${positions[i]}" 3 "▸ ${items[i]}" "$BLUE$BOLD"
       else line "${positions[i]}" 3 "  ${items[i]}" "$GRAY"; fi
     done
-    footer '↑↓ seleccionar · ENTER aceptar · BACK volver · ESC/q salir'
+    line 15 3 'Cambios no guardados' "$RED$BOLD"
+    changes=()
+    if status=$(git_repo -c core.quotePath=true status --porcelain=v1 --untracked-files=all 2>&1); then
+      if [[ -n "$status" ]]; then mapfile -t changes <<< "$status"; fi
+    else changes=('No se pudo consultar git status.'); fi
+    visible=$((ROWS-20))
+    ((offset<0)) && offset=0
+    ((offset> ${#changes[@]}-visible)) && offset=$((${#changes[@]}-visible))
+    ((offset<0)) && offset=0
+    if ((${#changes[@]}==0)); then line 16 5 'No hay cambios pendientes.' "$DARKGRAY"
+    else
+      for ((i=0;i<visible && offset+i<${#changes[@]};i++)); do
+        line "$((16+i))" 5 "${changes[offset+i]}" "$GRAY"
+      done
+    fi
+    line "$((ROWS-4))" 3 "${#changes[@]} archivos · PgUp/PgDn: desplazar" "$DARKGRAY"
+    if ((selected==4)); then line "$((ROWS-3))" 3 "▸ ${items[4]}" "$BLUE$BOLD"
+    else line "$((ROWS-3))" 3 "  ${items[4]}" "$GRAY"; fi
+    footer '↑↓ seleccionar · PgUp/PgDn cambios · ENTER · BACK volver · ESC/q salir'
     read_key
     case "$KEY" in
       UP) ((selected>0)) && ((selected--));;
-      DOWN) ((selected<3)) && ((selected++));;
+      DOWN) ((selected<4)) && ((selected++));;
+      PGUP|PAGEUP) offset=$((offset-visible));;
+      PGDOWN|PGDN|PAGEDOWN) offset=$((offset+visible));;
       ENTER) GIT_CHOICE=$selected; return 0;;
       BACKSPACE|ESC|q|Q) return 1;;
     esac
@@ -943,6 +1004,9 @@ git_menu() {
            fi
            if ((i==2)); then git_run_visible git_publish "$current" update && return 0
            else git_run_visible git_publish "$current" sync && return 0; fi;;
+      4) if [[ -z $(git_repo status --porcelain --untracked-files=all) ]]; then continue; fi
+         git_confirm_discard || continue
+         git_run_visible git_discard_changes;;
     esac
   done
 }
@@ -958,16 +1022,18 @@ request_exit() {
     center_line 8 'Los campos sin Guardar ficha no se publicarán.' "$DARKGRAY"
     center_line "$((ROWS/2-2))" '¿Registrar cambios en Git antes de salir?' "$FG"
     if ((selected==0)); then
-      center_line "$((ROWS/2))" '▸ No     Sí' "$BLUE$BOLD"
+      center_line "$((ROWS/2))" '  Sí   ▸ No  ' "$BLUE$BOLD"
     else
-      center_line "$((ROWS/2))" '  No   ▸ Sí' "$BLUE$BOLD"
+      center_line "$((ROWS/2))" '▸ Sí     No  ' "$BLUE$BOLD"
     fi
     footer 'y sí · n no · ←→ seleccionar · ENTER confirmar · BACK cancelar'
     read_key
     case "$KEY" in
       y|Y) selected=1; break;;
       n|N|ESC|q|Q) exit 0;;
-      LEFT|RIGHT|UP|DOWN) selected=$((1-selected));;
+      LEFT) selected=1;;
+      RIGHT) selected=0;;
+      UP|DOWN) selected=$((1-selected));;
       ENTER) ((selected)) || exit 0; break;;
       BACKSPACE) EXIT_DIALOG=0; KEY=RESIZE; return 0;;
     esac
