@@ -8,6 +8,30 @@
     {
       "option": "git rm --cached <fichero>",
       "description": "Parar de trackear con git pero no se elimina en local"
+    },
+    {
+      "option": "git worktree add --detach ../repo-old <commmit-hash>",
+      "description": "Cargar un commit anterior en otra carpeta para testing"
+    },
+    {
+      "option": "git worktree remove ../repo_old",
+      "description": "Eliminar carpeta de otro commit dentro del repo original"
+    },
+    {
+      "option": "git commit --amend",
+      "description": "Rehacer commit con nuevos cambios añadidos"
+    },
+    {
+      "option": "git reset --soft HEAD~1",
+      "description": "Eliminar commit pero manteniendo los cambios registrados"
+    },
+    {
+      "option": "git reset HEAD~1",
+      "description": "Eliminar commit y desregistrar cambios"
+    },
+    {
+      "option": "git reset --hard HEAD~1",
+      "description": "Eliminar commit y deshacer cambios desde el último commit guardado"
     }
   ]
 }
