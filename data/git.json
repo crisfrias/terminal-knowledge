@@ -4,5 +4,10 @@
     "libc6 libcurl3t64-gnutls libexpat1 libpcre2-8-0 zlib1g perl liberror-perl git-man"
   ],
   "description": "Protocolo de control de versiones",
-  "options": []
+  "options": [
+    {
+      "option": "git rm --cached <fichero>",
+      "description": "Parar de trackear con git pero no se elimina en local"
+    }
+  ]
 }
