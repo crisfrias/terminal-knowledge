@@ -1,0 +1,15 @@
+{
+  "title": "tree",
+  "packages": [],
+  "description": "Comando para ver de forma más visual el contenido de una carpeta",
+  "options": [
+    {
+      "option": "-L <numero_de_profundidad>",
+      "description": "Incluir todos los ficheros a ese número de profundidad entre carpetas"
+    },
+    {
+      "option": "-I '<fichero1>|<fichero2>|...' --noreport",
+      "description": "No incluir los ficheros escritos en el output del comando"
+    }
+  ]
+}
